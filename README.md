@@ -1,5 +1,7 @@
 # dsh-workspace-switch
 
+![CI](https://github.com/Attack825/dsh-workspace-switch/actions/workflows/ci.yml/badge.svg)
+
 把当前会话切到另一个工作区——本地目录，或者远程 SSH 工作区——会话继续用，不用重开。
 
 ## 功能
