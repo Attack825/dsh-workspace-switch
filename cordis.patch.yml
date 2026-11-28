@@ -1,0 +1,7 @@
+# dsh-workspace-switch bundle patch
+#
+# Host 半边提供 /workspace-switch/api/*；Client 半边在输入框左侧放一个切换按钮。
+- insert:
+    - id: workspace-switch
+      name: dsh-workspace-switch
+      config: {}

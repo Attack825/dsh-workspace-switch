@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Workspace switcher",
+    "description": "Moves the current session to another workspace — a local directory, or a remote SSH workspace you sign in to — while the conversation keeps running.",
+    "detail": "docs/DETAIL.md"
+  }
+}
