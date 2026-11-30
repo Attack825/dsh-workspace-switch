@@ -36,6 +36,7 @@
 
 ## 注意
 
+- 在远程工作区里切换＝给这个工作区**改绑连接**：镜像目录和会话都不动，Remote-SSH 的工具下一次调用就走新机器。
 - 只切目录，不搬文件。远程项目的内容要靠 `remote_ssh_sync` / `remote_ssh_push` 或版本控制同步。
 - 远程工作区依赖 [Remote-SSH](https://github.com/ZhangFengshun/dsh-remote-ssh) 插件；没装时只能用本地目录。
 - 切换只影响当前这条会话，同一工作区里的其它会话不变。

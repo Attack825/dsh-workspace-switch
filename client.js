@@ -101,7 +101,13 @@ window.__ModuleLoader__.load({
           if (data && data.ok) {
             setState(data)
             setPath(data.cwd || '')
-            if (data.profiles && data.profiles.length > 0) setProfileId(data.profiles[0].id)
+            if (data.currentRemote) {
+              setMode('remote')
+              if (data.currentRemote.profileId) setProfileId(data.currentRemote.profileId)
+              if (data.currentRemote.remotePath) setRemotePath(data.currentRemote.remotePath)
+            } else if (data.profiles && data.profiles.length > 0) {
+              setProfileId(data.profiles[0].id)
+            }
           }
         })
         return function () { alive = false }
@@ -171,6 +177,9 @@ window.__ModuleLoader__.load({
                 : null
             )
           : h('div', null,
+              h('div', { className: 'wss-hint' }, state.currentRemote
+                ? '当前会话已在这个远程工作区里：切换会原地改绑连接，镜像目录和会话都不动。'
+                : '会话还不在远程工作区里：切换会把会话移到新的镜像目录。'),
               h('div', { className: 'wss-row' },
                 h('div', { className: 'wss-field' },
                   h('label', null, '连接'),

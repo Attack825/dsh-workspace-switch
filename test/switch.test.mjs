@@ -88,11 +88,11 @@ function fakeRegistry(paths) {
   }
 }
 
-function fakeWorkingDirectory() {
+function fakeWorkingDirectory(current) {
   const calls = []
   return {
     calls,
-    get() { return '/old' },
+    get() { return current || '/old' },
     async set(agent, path) { calls.push({ agent, path }); return path }
   }
 }
@@ -239,6 +239,58 @@ test('state 返回本地工作区与远程连接（不泄露口令）', async ()
   assert.deepEqual(data.local, [{ id: 'w1', title: 'demo', path: '/demo' }])
   assert.equal(data.profiles[0].host, REMOTE_PROFILE.host)
   assert.equal(JSON.stringify(data).includes('"old"'), false)
+})
+
+test('远程切换：会话已在该远程工作区时原地改绑，不移动会话', async () => {
+  const mirror = await mkdtemp(join(tmpdir(), 'wss-rebind-'))
+  const record = {
+    id: 'w1', profileId: REMOTE_PROFILE.id, title: 'autodl-tmp',
+    remotePath: '~/autodl-tmp', mirrorPath: mirror, shellWorkspaceId: ''
+  }
+  const settings = fakeSettings({ profiles: [REMOTE_PROFILE], workspaces: [record] })
+  const registry = fakeRegistry([])
+  const workingDirectory = fakeWorkingDirectory(mirror)
+  mount({ settings, registry, workingDirectory, agents: fakeAgents() })
+
+  const { data } = await call('switch', {
+    kind: 'remote', sessionId: SESSION,
+    host: 'connect.westb.seetacloud.com', port: 2222, user: 'root', password: 'new', remotePath: '~/autodl-tmp'
+  })
+
+  assert.equal(data.ok, true)
+  assert.equal(data.rebound, true)
+  assert.equal(workingDirectory.calls.length, 0, '改绑不应该移动会话')
+  assert.equal(registry.created.length, 1, '只复用/补登记原镜像目录，不新建')
+  assert.equal(registry.created[0].path, mirror)
+
+  const patch = settings.calls[0].patch
+  assert.equal(patch.workspaces.length, 1)
+  assert.equal(patch.workspaces[0].id, 'w1')
+  assert.equal(patch.workspaces[0].mirrorPath, mirror)
+  const target = patch.profiles.find((item) => item.id === patch.workspaces[0].profileId)
+  assert.ok(target, '工作区要指向一条实际存在的连接')
+  assert.equal(target.host, 'connect.westb.seetacloud.com')
+  assert.equal(target.port, 2222)
+
+  const snapshot = JSON.parse(await readFile(join(mirror, '.remote-ssh.json'), 'utf8'))
+  assert.equal(snapshot.profileId, target.id)
+  assert.equal(snapshot.port, 2222)
+  assert.equal(snapshot.remotePath, '~/autodl-tmp')
+})
+
+test('state 指出当前会话所在的远程工作区', async () => {
+  const mirror = await mkdtemp(join(tmpdir(), 'wss-current-'))
+  const settings = fakeSettings({
+    profiles: [REMOTE_PROFILE],
+    workspaces: [{ id: 'w1', profileId: REMOTE_PROFILE.id, title: 'autodl-tmp', remotePath: '~/autodl-tmp', mirrorPath: mirror }]
+  })
+  mount({ settings, registry: fakeRegistry([]), workingDirectory: fakeWorkingDirectory(mirror), agents: fakeAgents() })
+
+  const { data } = await call('state', { sessionId: SESSION })
+
+  assert.equal(data.ok, true)
+  assert.equal(data.currentRemote.id, 'w1')
+  assert.equal(data.currentRemote.mirrorPath, mirror)
 })
 
 test('没有 x-requested-with 的请求被拒绝', async () => {

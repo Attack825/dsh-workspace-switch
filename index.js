@@ -3,13 +3,16 @@
  *
  * 目标：把「当前会话」切到另一个工作区，而会话本身继续用。
  *
- * 做法分三步，都不需要新建会话、不需要重启 DSH：
- *   1. 目标目录：本地目录直接校验；远程目录用 Remote-SSH 那边的连接配置 + 镜像目录。
- *   2. 工作区归属：workspaceRegistry.create(目录) 拿到（或复用）工作区实体。
- *   3. 会话目录：workingDirectory.set(agent, 目录) 把这条会话的 cwd 换过去。
+ * 两种切换方式，取决于会话现在在哪个工作区：
  *
- * Remote-SSH 的连接与远程工作区仍然是它自己的 settings 条目（`remote-ssh`）里的数据，
- * 这里只按它的数据形状读写，不修改它的代码。
+ *   1) 会话已经在远程工作区里 → **原地改绑**：保留镜像目录（会话的 cwd 不变），
+ *      只改 settings 里这条远程工作区的 profileId / remotePath，并重写镜像里的
+ *      `.remote-ssh.json`。Remote-SSH 的所有工具都按会话头的 cwd（不可变）去匹配
+ *      `workspaces[].mirrorPath`，所以只有这条路能让远程工具一起跟到新机器。
+ *
+ *   2) 会话不在远程工作区里（本地目录/还没绑定）→ 建好远程工作区镜像，再用
+ *      workingDirectory.set 把会话的目录换过去。DSH 自己的文件工具会跟过去；
+ *      Remote-SSH 的工具仍按会话头 cwd 路由，需要在结果里的提示中说明。
  */
 
 import { mkdir, stat, writeFile } from 'node:fs/promises'
@@ -68,6 +71,12 @@ function expandHome(input) {
   return text
 }
 
+/** Windows 路径比较：忽略大小写、斜杠方向与末尾分隔符。 */
+function samePath(a, b) {
+  const norm = (value) => String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+  return norm(a) !== '' && norm(a) === norm(b)
+}
+
 function isLoopback(hostHeader) {
   const host = String(hostHeader || '').split(':')[0].replace(/^\[|\]$/g, '').toLowerCase()
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
@@ -96,7 +105,7 @@ function requestTrusted(ctx, req) {
   return trustedHostsOf(ctx).some((item) => String(item).toLowerCase() === host)
 }
 
-// ---------------------------------------------------------------- 工作区
+// ---------------------------------------------------------------- 会话与环境
 
 function agentOf(ctx, sessionId) {
   const agents = ctx.get('agents')
@@ -104,12 +113,30 @@ function agentOf(ctx, sessionId) {
   return agents.get(sessionId)
 }
 
+function requireAgent(ctx, sessionId) {
+  const agent = agentOf(ctx, sessionId)
+  if (!agent) throw new Error('这条会话不在运行中（可能已结束），找不到对应 Agent。')
+  return agent
+}
+
+/** 会话当前的目录：优先读 workingDirectory；读不到就退回会话头。 */
+function sessionDirectory(ctx, agent) {
+  try {
+    const workingDirectory = ctx.get('workingDirectory')
+    if (workingDirectory && typeof workingDirectory.get === 'function') {
+      const value = workingDirectory.get(agent.session)
+      if (value) return String(value)
+    }
+  } catch {}
+  const header = agent && agent.session && agent.session.header
+  return header && header.cwd ? String(header.cwd) : ''
+}
+
 /** 把会话从旧工作区摘下来、挂到新工作区，再把 cwd 换过去。 */
 async function moveSession(ctx, sessionId, targetDirectory, title) {
   const registry = ctx.get('workspaceRegistry')
   const workingDirectory = ctx.get('workingDirectory')
-  const agent = agentOf(ctx, sessionId)
-  if (!agent) throw new Error('这条会话不在运行中（可能已结束），找不到对应 Agent。')
+  const agent = requireAgent(ctx, sessionId)
   if (!workingDirectory || typeof workingDirectory.set !== 'function') {
     throw new Error('workingDirectory 服务不可用，无法切换会话目录。')
   }
@@ -202,46 +229,97 @@ function titleOf(remotePath, fallback) {
   return last && last !== '~' ? last : fallback
 }
 
-/** 在 Remote-SSH 的数据里补齐「连接 + 远程工作区」，返回镜像目录。 */
-async function ensureRemoteWorkspace(ctx, settings, args) {
-  const { profiles, workspaces } = remoteSettings(settings)
-  const { profile, created } = resolveProfile(profiles, args)
+function profileLabel(profile) {
+  return String(profile.user || '') + '@' + String(profile.host || '') + ':' + String(profile.port || 22)
+}
 
-  const remotePath = String(args.remotePath || '').trim()
-  if (!remotePath) throw new Error('请填写远程目录。')
-
-  const nextProfiles = created
-    ? profiles.concat([profile])
-    : profiles.map((item) => (item && item.id === profile.id ? profile : item))
-
-  const existing = workspaces.find((item) => item && item.profileId === profile.id && String(item.remotePath) === remotePath)
-  const workspaceId = existing ? existing.id : newId('w')
-  const mirrorPath = (existing && existing.mirrorPath) || join(homedir(), '.dsh', 'remote-workspaces', workspaceId)
-
-  await mkdir(mirrorPath, { recursive: true })
-  const title = titleOf(remotePath, String(profile.name || profile.host))
+/** 写镜像目录里的连接快照（Remote-SSH 的文件面板与终端都读它）。 */
+async function writeSnapshot(mirrorPath, profile, remotePath, keepProxyJump) {
   const snapshot = {
     profileId: profile.id,
     host: profile.host,
     port: Number(profile.port) || 22,
     user: profile.user,
     keyPath: profile.keyPath || '',
-    proxyJump: profile.proxyJump || '',
+    proxyJump: profile.proxyJump || keepProxyJump || '',
     remotePath
   }
+  await mkdir(mirrorPath, { recursive: true })
   await writeFile(join(mirrorPath, SNAPSHOT), JSON.stringify(snapshot, null, 2) + '\n', 'utf8')
+  return snapshot
+}
+
+function profilesWith(profiles, profile, created) {
+  return created ? profiles.concat([profile]) : profiles.map((item) => (item && item.id === profile.id ? profile : item))
+}
+
+/**
+ * 原地改绑：会话已经在这个远程工作区的镜像目录里，只换连接与远端目录。
+ * 这是唯一能让 Remote-SSH 的工具也一起切过去的方式（它按会话头 cwd 匹配镜像）。
+ */
+async function rebindRemote(ctx, settings, data, current, args) {
+  const { profile, created } = resolveProfile(data.profiles, args)
+  const remotePath = String(args.remotePath || '').trim() || current.remotePath
+  if (!remotePath) throw new Error('请填写远程目录。')
+
+  const title = titleOf(remotePath, String(profile.name || profile.host))
+  const record = Object.assign({}, current, {
+    profileId: profile.id,
+    remotePath,
+    title
+  })
+  if (record.shellWorkspaceId === undefined) record.shellWorkspaceId = ''
+
+  await writeSnapshot(current.mirrorPath, profile, remotePath)
+  await settings.update(REMOTE_ENTRY, {
+    profiles: profilesWith(data.profiles, profile, created),
+    workspaces: data.workspaces.map((item) => (item && item.id === current.id ? record : item))
+  })
+
+  const registry = ctx.get('workspaceRegistry')
+  if (registry && typeof registry.create === 'function') {
+    try {
+      const native = await registry.create(current.mirrorPath, title)
+      if (native && native.title !== title && typeof native.setTitle === 'function') await native.setTitle(title)
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    kind: 'remote',
+    rebound: true,
+    title,
+    path: current.mirrorPath,
+    mirrorPath: current.mirrorPath,
+    workspaceId: current.id,
+    connection: { id: profile.id, name: profile.name, address: profileLabel(profile) },
+    remotePath,
+    hint: '已把当前远程工作区改绑到新的连接：镜像目录与会话不变，Remote-SSH 的工具下一次调用就走新机器。'
+  }
+}
+
+/** 会话还不在远程工作区里：建镜像目录 + 移动会话目录。 */
+async function createRemoteAndMove(ctx, settings, agent, args) {
+  const data = remoteSettings(settings)
+  const { profile, created } = resolveProfile(data.profiles, args)
+  const remotePath = String(args.remotePath || '').trim()
+  if (!remotePath) throw new Error('请填写远程目录。')
+
+  const existing = data.workspaces.find((item) => item && item.profileId === profile.id && String(item.remotePath) === remotePath)
+  const workspaceId = existing ? existing.id : newId('w')
+  const mirrorPath = (existing && existing.mirrorPath) || join(homedir(), '.dsh', 'remote-workspaces', workspaceId)
+  const title = titleOf(remotePath, String(profile.name || profile.host))
+
+  await writeSnapshot(mirrorPath, profile, remotePath)
   await writeFile(
     join(mirrorPath, 'README.md'),
-    '# 远程工作区\n\n这个目录是 `' + String(remotePath) + '` 在 ' + String(profile.user) + '@' + String(profile.host) +
-      ':' + String(profile.port || 22) + ' 上的本地镜像。\n\n读写远端请用 `remote_ssh_*` 工具。\n',
+    '# 远程工作区\n\n这个目录是 `' + remotePath + '` 在 ' + profileLabel(profile) + ' 上的本地镜像。\n\n读写远端请用 `remote_ssh_*` 工具。\n',
     'utf8'
   )
 
   const registry = ctx.get('workspaceRegistry')
   let native = null
-  if (registry && typeof registry.create === 'function') {
-    native = await registry.create(mirrorPath, title)
-  }
+  if (registry && typeof registry.create === 'function') native = await registry.create(mirrorPath, title)
 
   const record = {
     id: workspaceId,
@@ -258,11 +336,28 @@ async function ensureRemoteWorkspace(ctx, settings, args) {
   if (existing && existing.writeBackExclude !== undefined) record.writeBackExclude = existing.writeBackExclude
 
   const nextWorkspaces = existing
-    ? workspaces.map((item) => (item && item.id === existing.id ? record : item))
-    : workspaces.concat([record])
+    ? data.workspaces.map((item) => (item && item.id === existing.id ? record : item))
+    : data.workspaces.concat([record])
 
-  await settings.update(REMOTE_ENTRY, { profiles: nextProfiles, workspaces: nextWorkspaces })
-  return { profile, mirrorPath, title, workspaceId }
+  await settings.update(REMOTE_ENTRY, {
+    profiles: profilesWith(data.profiles, profile, created),
+    workspaces: nextWorkspaces
+  })
+
+  const { workspace, committed } = await moveSession(ctx, args.sessionId, mirrorPath, title)
+  return {
+    ok: true,
+    kind: 'remote',
+    rebound: false,
+    title: workspace.title,
+    path: committed,
+    mirrorPath,
+    workspaceId: String(workspace.id),
+    connection: { id: profile.id, name: profile.name, address: profileLabel(profile) },
+    remotePath,
+    hint: '会话已切到该远程工作区的镜像目录。注意：Remote-SSH 的工具按会话原始目录路由，' +
+      '如果它们仍指向旧机器，请在远程工作区里新建会话，或直接用 remote_ssh_* 的 profileId 参数。'
+  }
 }
 
 // ---------------------------------------------------------------- 动作
@@ -278,36 +373,40 @@ async function switchLocal(ctx, args) {
     throw new Error('目录不存在：' + target)
   }
   if (!info.isDirectory()) throw new Error('不是目录：' + target)
+
+  const agent = requireAgent(ctx, args.sessionId)
+  const before = sessionDirectory(ctx, agent)
   const { workspace, committed } = await moveSession(ctx, args.sessionId, target)
+
+  let wasRemote = false
+  try {
+    const data = remoteSettings(ctx.get('settings'))
+    wasRemote = data.workspaces.some((item) => item && item.mirrorPath && samePath(item.mirrorPath, before))
+  } catch {}
+
   return {
     ok: true,
     kind: 'local',
     title: workspace.title,
     path: committed,
     workspaceId: String(workspace.id),
-    hint: '会话已切到该目录；侧栏工作区列表如果没刷新，重开这个会话即可看到。'
+    hint: wasRemote
+      ? '会话目录已切到本地。Remote-SSH 的工具仍按会话原始目录路由，可能还指向原来的远程工作区。'
+      : '会话已切到该目录；侧栏工作区列表如果没刷新，重开这个会话即可看到。'
   }
 }
 
 async function switchRemote(ctx, args) {
   const settings = ctx.get('settings')
-  const ensured = await ensureRemoteWorkspace(ctx, settings, args)
-  const { workspace, committed } = await moveSession(ctx, args.sessionId, ensured.mirrorPath, ensured.title)
-  return {
-    ok: true,
-    kind: 'remote',
-    title: workspace.title,
-    path: committed,
-    mirrorPath: ensured.mirrorPath,
-    workspaceId: String(workspace.id),
-    connection: {
-      id: ensured.profile.id,
-      name: ensured.profile.name,
-      address: String(ensured.profile.user) + '@' + String(ensured.profile.host) + ':' + String(ensured.profile.port || 22)
-    },
-    remotePath: String(args.remotePath || ''),
-    hint: '会话已切到该远程工作区；这条连接之后可以直接复用，下次换机器只改连接即可。'
-  }
+  const agent = requireAgent(ctx, args.sessionId)
+  const currentDirectory = sessionDirectory(ctx, agent)
+  const data = remoteSettings(settings)
+  const current = currentDirectory
+    ? data.workspaces.find((item) => item && item.mirrorPath && samePath(item.mirrorPath, currentDirectory))
+    : undefined
+
+  if (current) return rebindRemote(ctx, settings, data, current, args)
+  return createRemoteAndMove(ctx, settings, agent, args)
 }
 
 async function stateOf(ctx, args) {
@@ -317,8 +416,11 @@ async function stateOf(ctx, args) {
     title: item.title,
     path: item.path
   }))
+
   let profiles = []
   let remoteWorkspaces = []
+  let currentRemote = null
+  let cwd = ''
   try {
     const settings = ctx.get('settings')
     const data = remoteSettings(settings)
@@ -336,18 +438,27 @@ async function stateOf(ctx, args) {
       profileId: item.profileId,
       mirrorPath: item.mirrorPath
     }))
+    if (args.sessionId) {
+      const agent = agentOf(ctx, args.sessionId)
+      if (agent) {
+        cwd = sessionDirectory(ctx, agent)
+        const hit = data.workspaces.find((item) => item && item.mirrorPath && samePath(item.mirrorPath, cwd))
+        if (hit) {
+          currentRemote = {
+            id: hit.id,
+            title: hit.title,
+            remotePath: hit.remotePath,
+            profileId: hit.profileId,
+            mirrorPath: hit.mirrorPath
+          }
+        }
+      }
+    }
   } catch (error) {
     remoteWorkspaces = []
   }
-  const agent = args.sessionId ? agentOf(ctx, args.sessionId) : undefined
-  let cwd = ''
-  try {
-    const workingDirectory = ctx.get('workingDirectory')
-    if (agent && workingDirectory && typeof workingDirectory.get === 'function') {
-      cwd = workingDirectory.get(agent.session)
-    }
-  } catch {}
-  return { ok: true, cwd, local, profiles, remoteWorkspaces }
+
+  return { ok: true, cwd, currentRemote, local, profiles, remoteWorkspaces }
 }
 
 function apply(ctx) {
