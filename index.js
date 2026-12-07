@@ -77,6 +77,17 @@ function samePath(a, b) {
   return norm(a) !== '' && norm(a) === norm(b)
 }
 
+/** 目录还在不在（登录界面里要标出已经失效的工作区）。 */
+async function dirExists(path) {
+  if (!path) return false
+  try {
+    const info = await stat(path)
+    return info.isDirectory()
+  } catch {
+    return false
+  }
+}
+
 function isLoopback(hostHeader) {
   const host = String(hostHeader || '').split(':')[0].replace(/^\[|\]$/g, '').toLowerCase()
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
@@ -400,15 +411,32 @@ async function switchLocal(ctx, args) {
     wasRemote = data.workspaces.some((item) => item && item.mirrorPath && samePath(item.mirrorPath, before))
   } catch {}
 
+  // DSH 把会话的工作区钉在会话头的 cwd 上：改工作目录不会改变工作区归属，
+  // 文件页（资源管理器）仍然按原工作区找目录。原目录没了就会出现「这个目录不在了」。
+  const registry = ctx.get('workspaceRegistry')
+  const header = agent.session && agent.session.header
+  const boundPath = header && header.cwd ? String(header.cwd) : ''
+  const bound = registry && typeof registry.list === 'function'
+    ? (registry.list() || []).find((item) => samePath(item.path, boundPath))
+    : undefined
+  const boundExists = await dirExists(boundPath)
+
+  const hint = boundExists
+    ? '会话目录已切到目标目录，但工作区归属没变：文件页（资源管理器）仍显示原工作区 ' +
+      JSON.stringify(boundPath) + '。要在新目录里用文件页，请在那个工作区新建会话。'
+    : '⚠️ 这条会话绑定的工作区目录已经不存在：' + JSON.stringify(boundPath) +
+      '。文件页会提示「这个目录不在了」。把目录恢复（或建一个指向现位置的目录联接）即可修复；' +
+      '改工作目录不会改变工作区归属。'
+
   return {
     ok: true,
     kind: 'local',
     title: workspace.title,
     path: committed,
     workspaceId: String(workspace.id),
-    hint: wasRemote
-      ? '会话目录已切到本地。Remote-SSH 的工具仍按会话原始目录路由，可能还指向原来的远程工作区。'
-      : '会话已切到该目录；侧栏工作区列表如果没刷新，重开这个会话即可看到。'
+    workspace: bound ? { id: String(bound.id), title: bound.title, path: boundPath, exists: boundExists } : { path: boundPath, exists: boundExists },
+    wasRemote,
+    hint
   }
 }
 
@@ -428,15 +456,18 @@ async function switchRemote(ctx, args) {
 
 async function stateOf(ctx, args) {
   const registry = ctx.get('workspaceRegistry')
-  const local = (registry && typeof registry.list === 'function' ? registry.list() : []).map((item) => ({
+  const localList = registry && typeof registry.list === 'function' ? registry.list() : []
+  const local = await Promise.all(localList.map(async (item) => ({
     id: String(item.id),
     title: item.title,
-    path: item.path
-  }))
+    path: item.path,
+    exists: await dirExists(item.path)
+  })))
 
   let profiles = []
   let remoteWorkspaces = []
   let currentRemote = null
+  let currentWorkspace = null
   let cwd = ''
   try {
     const settings = ctx.get('settings')
@@ -460,6 +491,17 @@ async function stateOf(ctx, args) {
       if (agent) {
         try { await healSessionWorkspace(ctx, agent) } catch {}
         cwd = sessionDirectory(ctx, agent)
+        const header = agent.session && agent.session.header
+        const boundPath = header && header.cwd ? String(header.cwd) : ''
+        if (boundPath) {
+          const bound = localList.find((item) => samePath(item.path, boundPath))
+          currentWorkspace = {
+            id: bound ? String(bound.id) : '',
+            title: bound ? bound.title : '',
+            path: boundPath,
+            exists: await dirExists(boundPath)
+          }
+        }
         const hit = data.workspaces.find((item) => item && item.mirrorPath && samePath(item.mirrorPath, cwd))
         if (hit) {
           currentRemote = {
@@ -476,7 +518,7 @@ async function stateOf(ctx, args) {
     remoteWorkspaces = []
   }
 
-  return { ok: true, cwd, currentRemote, local, profiles, remoteWorkspaces }
+  return { ok: true, cwd, currentRemote, currentWorkspace, local, profiles, remoteWorkspaces }
 }
 
 function apply(ctx) {

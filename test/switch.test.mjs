@@ -236,7 +236,10 @@ test('state 返回本地工作区与远程连接（不泄露口令）', async ()
   const { data } = await call('state', { sessionId: SESSION })
 
   assert.equal(data.ok, true)
-  assert.deepEqual(data.local, [{ id: 'w1', title: 'demo', path: '/demo' }])
+  assert.equal(data.local[0].id, 'w1')
+  assert.equal(data.local[0].title, 'demo')
+  assert.equal(data.local[0].path, '/demo')
+  assert.equal(typeof data.local[0].exists, 'boolean')
   assert.equal(data.profiles[0].host, REMOTE_PROFILE.host)
   assert.equal(JSON.stringify(data).includes('"old"'), false)
 })
@@ -291,6 +294,35 @@ test('state 指出当前会话所在的远程工作区', async () => {
   assert.equal(data.ok, true)
   assert.equal(data.currentRemote.id, 'w1')
   assert.equal(data.currentRemote.mirrorPath, mirror)
+})
+
+test('本地切换：切完后说明工作区归属没变，并标出原目录是否还在', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wss-local-info-'))
+  const registry = fakeRegistry([{ id: 'w-old', title: 'old', path: '/old' }])
+  mount({ registry, workingDirectory: fakeWorkingDirectory(), agents: fakeAgents() })
+
+  const { data } = await call('switch', { kind: 'local', sessionId: SESSION, path: dir })
+
+  assert.equal(data.ok, true)
+  assert.equal(data.workspace.path, '/old')
+  assert.equal(data.workspace.exists, false, '会话绑定的原工作区目录不在时要标出来')
+  assert.match(data.hint, /工作区归属没变|目录已经不存在/)
+})
+
+test('state 标出已失效的本地工作区目录', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wss-state-exists-'))
+  const registry = fakeRegistry([
+    { id: 'w1', title: 'alive', path: dir },
+    { id: 'w2', title: 'gone', path: join(tmpdir(), 'wss-missing-' + Date.now()) }
+  ])
+  mount({ registry, workingDirectory: fakeWorkingDirectory(), agents: fakeAgents() })
+
+  const { data } = await call('state', { sessionId: SESSION })
+
+  const alive = data.local.find((item) => item.id === 'w1')
+  const gone = data.local.find((item) => item.id === 'w2')
+  assert.equal(alive.exists, true)
+  assert.equal(gone.exists, false)
 })
 
 test('没有 x-requested-with 的请求被拒绝', async () => {

@@ -153,6 +153,13 @@ window.__ModuleLoader__.load({
 
         mode === 'local'
           ? h('div', null,
+              h('div', { className: 'wss-hint', style: state.currentWorkspace && state.currentWorkspace.exists === false ? { color: 'var(--dsw-alias-state-error-primary)' } : undefined },
+                state.currentWorkspace
+                  ? '这条会话属于工作区「' + (state.currentWorkspace.title || state.currentWorkspace.path) + '」。改工作目录不会改变工作区归属，文件页仍然看它。' +
+                    (state.currentWorkspace.exists === false
+                      ? ' ⚠️ 该目录已不存在，文件页会提示「这个目录不在了」——把目录恢复（或建一个指向现位置的目录联接）即可修复。'
+                      : '')
+                  : '选择本地目录后，会话的当前目录会切过去。'),
               field('目录路径（绝对路径，或 ~/ 开头）',
                 h('input', {
                   value: path,
@@ -162,15 +169,17 @@ window.__ModuleLoader__.load({
               ),
               recentLocal.length > 0
                 ? h('div', null,
-                    h('div', { className: 'wss-hint' }, '或选一个已有工作区：'),
+                    h('div', { className: 'wss-hint' }, '或选一个已有工作区（灰掉的目录已经不存在）：'),
                     h('div', { className: 'wss-pills' },
                       recentLocal.map(function (item) {
                         return h('button', {
                           key: item.id,
                           className: 'wss-pill',
-                          title: item.path,
-                          onClick: function () { setPath(item.path) }
-                        }, item.title || item.path)
+                          disabled: item.exists === false,
+                          style: item.exists === false ? { opacity: 0.5, cursor: 'default', textDecoration: 'line-through' } : undefined,
+                          title: item.exists === false ? item.path + '（目录不存在）' : item.path,
+                          onClick: function () { if (item.exists !== false) setPath(item.path) }
+                        }, (item.title || item.path) + (item.exists === false ? '（目录不存在）' : ''))
                       })
                     )
                   )
