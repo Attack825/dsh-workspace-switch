@@ -89,6 +89,7 @@ window.__ModuleLoader__.load({
       var [user, setUser] = React.useState('root')
       var [password, setPassword] = React.useState('')
       var [showNew, setShowNew] = React.useState(false)
+      var [linkOld, setLinkOld] = React.useState(true)
       var [state, setState] = React.useState({ local: [], profiles: [], remoteWorkspaces: [], cwd: '' })
       var [busy, setBusy] = React.useState(false)
       var [error, setError] = React.useState('')
@@ -127,7 +128,7 @@ window.__ModuleLoader__.load({
               password,
               remotePath
             }
-          : { kind: 'local', sessionId: sessionId, path }
+          : { kind: 'local', sessionId: sessionId, path: path, linkOldPath: linkOld }
         api('switch', payload).then(function (data) {
           setBusy(false)
           if (data && data.ok) setResult(data)
@@ -160,6 +161,12 @@ window.__ModuleLoader__.load({
                       ? ' ⚠️ 该目录已不存在，文件页会提示「这个目录不在了」——把目录恢复（或建一个指向现位置的目录联接）即可修复。'
                       : '')
                   : '选择本地目录后，会话的当前目录会切过去。'),
+              state.currentWorkspace && state.currentWorkspace.exists === false
+                ? h('label', { className: 'wss-hint', style: { display: 'flex', alignItems: 'center', gap: '5px', cursor: 'pointer' } },
+                    h('input', { type: 'checkbox', checked: linkOld, onChange: function (event) { setLinkOld(event.target.checked) } }),
+                    '在原路径建一个目录联接指向目标目录（修复文件页，不改任何文件）'
+                  )
+                : null,
               field('目录路径（绝对路径，或 ~/ 开头）',
                 h('input', {
                   value: path,

@@ -15,9 +15,9 @@
  *      Remote-SSH 的工具仍按会话头 cwd 路由，需要在结果里的提示中说明。
  */
 
-import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { mkdir, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 const API_BASE = '/workspace-switch/api/'
 const REMOTE_ENTRY = 'remote-ssh'
@@ -86,6 +86,25 @@ async function dirExists(path) {
   } catch {
     return false
   }
+}
+
+/**
+ * 在会话原来的工作区路径上放一个指向新目录的联接。
+ * 文件夹被剪切走之后，这条工作区就失效了（文件页报「这个目录不在了」）；
+ * 旧路径重新「存在」后，会话不需要换工作区就能继续用。
+ */
+async function linkOldPath(boundPath, target) {
+  if (!boundPath) return { ok: false, error: '这条会话没有记录原始目录。' }
+  if (samePath(boundPath, target)) return { ok: false, error: '目标就是原目录，不需要联接。' }
+  if (await dirExists(boundPath)) return { ok: false, error: '原路径仍然存在，没有覆盖它。' }
+  const parent = dirname(boundPath)
+  if (!(await dirExists(parent))) return { ok: false, error: '原路径的上级目录不存在：' + parent }
+  try {
+    await symlink(target, boundPath, process.platform === 'win32' ? 'junction' : 'dir')
+  } catch (error) {
+    return { ok: false, error: String((error && error.message) || error) }
+  }
+  return { ok: true, path: boundPath, target }
 }
 
 function isLoopback(hostHeader) {
@@ -419,14 +438,29 @@ async function switchLocal(ctx, args) {
   const bound = registry && typeof registry.list === 'function'
     ? (registry.list() || []).find((item) => samePath(item.path, boundPath))
     : undefined
-  const boundExists = await dirExists(boundPath)
+  let boundExists = await dirExists(boundPath)
 
-  const hint = boundExists
-    ? '会话目录已切到目标目录，但工作区归属没变：文件页（资源管理器）仍显示原工作区 ' +
-      JSON.stringify(boundPath) + '。要在新目录里用文件页，请在那个工作区新建会话。'
-    : '⚠️ 这条会话绑定的工作区目录已经不存在：' + JSON.stringify(boundPath) +
-      '。文件页会提示「这个目录不在了」。把目录恢复（或建一个指向现位置的目录联接）即可修复；' +
-      '改工作目录不会改变工作区归属。'
+  let link = null
+  if (args.linkOldPath === true) {
+    link = await linkOldPath(boundPath, committed)
+    if (link.ok) boundExists = await dirExists(boundPath)
+  }
+
+  let hint
+  if (link && link.ok) {
+    hint = '已在原工作区路径建好目录联接：' + JSON.stringify(link.path) + ' → ' + JSON.stringify(link.target) +
+      '。这条会话不用换工作区，文件页会显示新位置的同一份内容。'
+  } else if (link && !link.ok) {
+    hint = boundExists
+      ? '原路径仍然存在，已跳过联接：文件页仍显示原工作区 ' + JSON.stringify(boundPath) + '。'
+      : '目录已切换，但没能建联接：' + link.error + '。文件页仍会提示原工作区目录不存在。'
+  } else if (boundExists) {
+    hint = '会话目录已切到目标目录，但工作区归属没变：文件页（资源管理器）仍显示原工作区 ' +
+      JSON.stringify(boundPath) + '。要在新目录里用文件页，请在那个工作区新建会话，或勾选「建目录联接」。'
+  } else {
+    hint = '⚠️ 这条会话绑定的工作区目录已经不存在：' + JSON.stringify(boundPath) +
+      '。文件页会提示「这个目录不在了」。重新切一次并勾选「建目录联接」即可修复。'
+  }
 
   return {
     ok: true,
@@ -435,6 +469,7 @@ async function switchLocal(ctx, args) {
     path: committed,
     workspaceId: String(workspace.id),
     workspace: bound ? { id: String(bound.id), title: bound.title, path: boundPath, exists: boundExists } : { path: boundPath, exists: boundExists },
+    link,
     wasRemote,
     hint
   }

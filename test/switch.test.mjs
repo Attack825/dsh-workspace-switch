@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -97,8 +97,9 @@ function fakeWorkingDirectory(current) {
   }
 }
 
-function fakeAgents() {
-  return { get: (id) => (id === SESSION ? { id, session: { header: { cwd: '/old' } } } : undefined) }
+function fakeAgents(cwd) {
+  const header = { cwd: cwd || '/old' }
+  return { get: (id) => (id === SESSION ? { id, session: { header } } : undefined) }
 }
 
 const REMOTE_PROFILE = {
@@ -323,6 +324,38 @@ test('state 标出已失效的本地工作区目录', async () => {
   const gone = data.local.find((item) => item.id === 'w2')
   assert.equal(alive.exists, true)
   assert.equal(gone.exists, false)
+})
+
+test('本地切换：原工作区目录不存在时，可在原路径建目录联接', async () => {
+  const parent = await mkdtemp(join(tmpdir(), 'wss-link-'))
+  const oldPath = join(parent, 'old-project')
+  const target = await mkdtemp(join(tmpdir(), 'wss-link-target-'))
+  const registry = fakeRegistry([{ id: 'w-old', title: 'old', path: oldPath }])
+  const workingDirectory = fakeWorkingDirectory(oldPath)
+  mount({ registry, workingDirectory, agents: fakeAgents(oldPath) })
+
+  const { data } = await call('switch', { kind: 'local', sessionId: SESSION, path: target, linkOldPath: true })
+
+  assert.equal(data.ok, true)
+  assert.equal(data.link.ok, true)
+  assert.equal(data.workspace.exists, true, '建好联接后原路径重新存在')
+  const info = await stat(oldPath)
+  assert.equal(info.isDirectory(), true)
+  assert.equal(await realpath(oldPath), await realpath(target))
+  assert.match(data.hint, /目录联接/)
+})
+
+test('本地切换：原路径还在时不覆盖，明确报告', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'wss-link-skip-'))
+  const bound = await mkdtemp(join(tmpdir(), 'wss-link-bound-'))
+  const registry = fakeRegistry([{ id: 'w-old', title: 'old', path: bound }])
+  mount({ registry, workingDirectory: fakeWorkingDirectory(bound), agents: fakeAgents(bound) })
+
+  const { data } = await call('switch', { kind: 'local', sessionId: SESSION, path: dir, linkOldPath: true })
+
+  assert.equal(data.ok, true)
+  assert.equal(data.link.ok, false)
+  assert.match(data.link.error, /仍然存在/)
 })
 
 test('没有 x-requested-with 的请求被拒绝', async () => {
