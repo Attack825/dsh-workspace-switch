@@ -132,7 +132,7 @@ function sessionDirectory(ctx, agent) {
   return header && header.cwd ? String(header.cwd) : ''
 }
 
-/** 把会话从旧工作区摘下来、挂到新工作区，再把 cwd 换过去。 */
+/** 把会话的当前目录换过去（不动工作区归属：DSH 里会话的工作区由会话头 cwd 固定）。 */
 async function moveSession(ctx, sessionId, targetDirectory, title) {
   const registry = ctx.get('workspaceRegistry')
   const workingDirectory = ctx.get('workingDirectory')
@@ -145,16 +145,31 @@ async function moveSession(ctx, sessionId, targetDirectory, title) {
   }
 
   const workspace = await registry.create(targetDirectory, title)
-  const previous = (registry.list() || []).find((item) => item.id !== workspace.id && (item.sessionIds || []).includes(sessionId))
-  if (previous && typeof previous.detachSession === 'function') {
-    try { await previous.detachSession(sessionId) } catch {}
-  }
-
   const committed = await workingDirectory.set(agent, workspace.path)
-  if (typeof workspace.attachSession === 'function') {
-    try { await workspace.attachSession(sessionId) } catch {}
-  }
   return { workspace, committed: committed || workspace.path }
+}
+
+/**
+ * 自愈：会话没归属任何工作区时，按会话头 cwd 找回来。
+ * 曾经切换过又被删掉工作区的会话会落到这个状态，文件页会因为找不到工作区而打不开。
+ */
+async function healSessionWorkspace(ctx, agent) {
+  const registry = ctx.get('workspaceRegistry')
+  if (!registry || typeof registry.list !== 'function') return null
+  const sessionId = String(agent.id)
+  const owned = (registry.list() || []).find((item) => (item.sessionIds || []).includes(sessionId))
+  if (owned) return owned
+  const header = agent.session && agent.session.header
+  const cwd = header && header.cwd ? String(header.cwd) : ''
+  if (!cwd) return null
+  const target = (registry.list() || []).find((item) => samePath(item.path, cwd))
+  if (!target || typeof target.attachSession !== 'function') return null
+  try {
+    await target.attachSession(sessionId)
+    return target
+  } catch {
+    return null
+  }
 }
 
 // ---------------------------------------------------------------- 远程
@@ -375,6 +390,7 @@ async function switchLocal(ctx, args) {
   if (!info.isDirectory()) throw new Error('不是目录：' + target)
 
   const agent = requireAgent(ctx, args.sessionId)
+  try { await healSessionWorkspace(ctx, agent) } catch {}
   const before = sessionDirectory(ctx, agent)
   const { workspace, committed } = await moveSession(ctx, args.sessionId, target)
 
@@ -399,6 +415,7 @@ async function switchLocal(ctx, args) {
 async function switchRemote(ctx, args) {
   const settings = ctx.get('settings')
   const agent = requireAgent(ctx, args.sessionId)
+  try { await healSessionWorkspace(ctx, agent) } catch {}
   const currentDirectory = sessionDirectory(ctx, agent)
   const data = remoteSettings(settings)
   const current = currentDirectory
@@ -441,6 +458,7 @@ async function stateOf(ctx, args) {
     if (args.sessionId) {
       const agent = agentOf(ctx, args.sessionId)
       if (agent) {
+        try { await healSessionWorkspace(ctx, agent) } catch {}
         cwd = sessionDirectory(ctx, agent)
         const hit = data.workspaces.find((item) => item && item.mirrorPath && samePath(item.mirrorPath, cwd))
         if (hit) {
